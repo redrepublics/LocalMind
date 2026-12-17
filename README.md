@@ -1,3 +1,10 @@
+<div align="center">
+
+<img src="assets/images/localmind-logo.png" width="260" alt="LocalMind">
+
+### Локальный ИИ. Твои правила. Твой компьютер.
+
+</div>
 # ✦ LocalMind
 
 ### Локальный ИИ. Твои правила. Твой компьютер.
