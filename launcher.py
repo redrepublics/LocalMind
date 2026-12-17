@@ -8,6 +8,8 @@ import time
 import subprocess
 import logging
 import traceback
+import shutil
+import urllib.request
 from pathlib import Path
 from logging.handlers import RotatingFileHandler
 
@@ -20,6 +22,13 @@ else:
     RESOURCE_DIR = APP_DIR
 
 APP_FILE = RESOURCE_DIR / "app.py"
+VERSION_FILE = RESOURCE_DIR / "version.txt"
+DEFAULT_MODEL = "qwen3:8b"
+OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
+try:
+    APP_VERSION = VERSION_FILE.read_text(encoding="utf-8").strip()
+except Exception:
+    APP_VERSION = "0.0.0"
 
 HOST = "127.0.0.1"
 PORT = 8501
@@ -108,31 +117,106 @@ def port_is_open(port):
 # OLLAMA
 # =========================
 
-def start_ollama():
-    logger.info("Проверка Ollama.")
 
-    if port_is_open(OLLAMA_PORT):
-        logger.info("Ollama уже запущена.")
-        return
+def find_ollama():
+    """Find an installed Ollama executable without installing anything."""
+    found = shutil.which("ollama")
+    if found:
+        return found
+    candidates = [
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Ollama" / "ollama.exe",
+        Path(r"C:\Program Files\Ollama\ollama.exe"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
-    logger.info("Попытка запуска Ollama.")
+
+def offer_ollama_install():
+    message = (
+        "LocalMind не может запуститься: Ollama не установлена.\n\n"
+        "Установи Ollama с официального сайта:\n"
+        f"{OLLAMA_DOWNLOAD_URL}\n\n"
+        "LocalMind ничего не скачивает и не устанавливает самостоятельно."
+    )
+    result = ctypes.windll.user32.MessageBoxW(
+        None, message, "LocalMind — требуется Ollama", 0x24
+    )
+    if result == 6:
+        import webbrowser
+        webbrowser.open(OLLAMA_DOWNLOAD_URL)
+
+
+def check_model(ollama_exe):
+    """Start an installed Ollama service if needed, then check local model tags."""
+    logger.info("Проверка установленной модели %s.", DEFAULT_MODEL)
+    if not port_is_open(OLLAMA_PORT):
+        logger.info("Служба Ollama не запущена; запускается установленная служба.")
+        try:
+            subprocess.Popen(
+                [ollama_exe, "serve"],
+                creationflags=subprocess.CREATE_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as error:
+            raise RuntimeError(
+                "Ollama установлена, но её службу не удалось запустить.\n\n"
+                "Запусти Ollama вручную и повтори запуск LocalMind."
+            ) from error
+        for _ in range(20):
+            if port_is_open(OLLAMA_PORT):
+                break
+            time.sleep(1)
+
+    if not port_is_open(OLLAMA_PORT):
+        raise RuntimeError(
+            "Ollama установлена, но локальный сервис недоступен.\n\n"
+            "Запусти Ollama вручную и повтори запуск LocalMind."
+        )
 
     try:
-        subprocess.Popen(
-            ["ollama", "serve"],
-            creationflags=subprocess.CREATE_NO_WINDOW
+        with urllib.request.urlopen(
+            f"http://127.0.0.1:{OLLAMA_PORT}/api/tags", timeout=5
+        ) as response:
+            payload = response.read().decode("utf-8")
+        installed_models = [
+            item.get("name", "")
+            for item in __import__("json").loads(payload).get("models", [])
+        ]
+    except Exception as error:
+        raise RuntimeError(
+            "Не удалось проверить список моделей Ollama.\n\n"
+            "Проверь, что Ollama работает, и повтори запуск."
+        ) from error
+
+    if DEFAULT_MODEL not in installed_models:
+        message = (
+            f"LocalMind не может запуститься: модель {DEFAULT_MODEL} не установлена.\n\n"
+            "Чтобы установить её самостоятельно, открой PowerShell и выполни:\n\n"
+            f"ollama pull {DEFAULT_MODEL}\n\n"
+            "LocalMind не скачивает и не устанавливает модели автоматически."
         )
-    except FileNotFoundError:
-        raise RuntimeError("Ollama не найдена.")
+        ctypes.windll.user32.MessageBoxW(
+            None, message, "LocalMind — модель не найдена", 0x40
+        )
+        return False
 
-    for attempt in range(15):
-        if port_is_open(OLLAMA_PORT):
-            logger.info("Ollama успешно запущена.")
-            return
+    logger.info("Модель %s найдена.", DEFAULT_MODEL)
+    return True
 
-        time.sleep(1)
 
-    raise RuntimeError("Ollama не запустилась за 15 секунд.")
+def check_ollama_and_model():
+    logger.info("Проверка установки Ollama.")
+    ollama_exe = find_ollama()
+    if not ollama_exe:
+        logger.warning("Ollama не найдена.")
+        offer_ollama_install()
+        return False
+    logger.info("Ollama найдена: %s", ollama_exe)
+    return check_model(ollama_exe)
 
 
 # =========================
@@ -166,9 +250,12 @@ def run_localmind():
             "Возможно, LocalMind уже запущен."
         )
 
-    os.environ["STREAMLIT_GLOBAL_DEVELOPMENT_MODE"] = "false"
+    os.environ["STREAMLIT_GLOBAL_DEVELOPMENTMODE"] = "false"
 
-    start_ollama()
+    if not check_ollama_and_model():
+        return
+
+    os.environ["LOCALMIND_VERSION"] = APP_VERSION
 
     logger.info("Подготовка Streamlit.")
 
@@ -186,6 +273,7 @@ def run_localmind():
         "--server.address=127.0.0.1",
         "--server.port=8501",
         "--server.headless=true",
+        "--global.developmentMode=false",
         "--browser.gatherUsageStats=false",
         "--server.fileWatcherType=none"
     ]
@@ -206,6 +294,7 @@ def main():
     logger.info("Запуск LocalMind.")
     logger.info(f"Версия Python: {sys.version}")
     logger.info(f"Путь приложения: {APP_DIR}")
+    logger.info(f"Версия LocalMind: {APP_VERSION}")
 
     try:
         if not acquire_single_instance():

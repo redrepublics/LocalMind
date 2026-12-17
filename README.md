@@ -1,5 +1,19 @@
 <div align="center">
 
+[⬇ Скачать LocalMind для Windows](https://github.com/redrepublics/LocalMind/releases/latest/download/LocalMind.exe)
+
+По умолчанию используется языковая модель **Qwen3 8B** (`qwen3:8b`).
+
+Приложение запускается на Windows и открывает интерфейс в браузере. Обработка запросов выполняется локально через Ollama.
+
+**Перед запуском необходимо установить:**
+- [Ollama](https://ollama.com/download)
+- Модель `qwen3:8b` (команда: `ollama pull qwen3:8b`)
+
+Модель и Ollama не входят в EXE и устанавливаются отдельно.
+
+---
+
 # ✦ LocalMind
 
 ### Локальный ИИ. Твои правила. Твой компьютер.
