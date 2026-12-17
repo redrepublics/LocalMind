@@ -1,9 +1,19 @@
 <div align="center">
-
-<img src="assets/images/localmind-logo.png" width="260" alt="LocalMind">
-
-### Локальный ИИ. Твои правила. Твой компьютер.
-
+  <table>
+    <tr>
+      <td width="180" align="center" valign="middle">
+        <img src="https://github.com/redrepublics/LocalMind/raw/master/assets/images/localmind-logo.png" width="150" alt="LocalMind logo">
+      </td>
+      <td align="left" valign="middle">
+        <h1>LocalMind</h1>
+        <h3>Локальный ИИ. Твои правила. Твой компьютер.</h3>
+        <p>Лёгкий интерфейс для общения с локальными языковыми моделями через Ollama.</p>
+        <p><strong>Теперь доступен готовый EXE для Windows!</strong></p>
+        <p>Скачай приложение, запусти двойным щелчком и работай со своим локальным ИИ через браузер. Python и ручной запуск не требуются.</p>
+        <p><em>Личная площадка для экспериментов с локальным ИИ, созданная с любопытством и помощью вайб-кодинга.</em></p>
+      </td>
+    </tr>
+  </table>
 </div>
 # ✦ LocalMind
 
