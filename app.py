@@ -253,9 +253,12 @@ h1,h2,h3 {color:#20394a}
     padding:15px 18px;box-shadow:0 2px 8px rgba(31,55,78,.045);
     margin:12px 0;width:100%
 }
-/* Human messages stay on the left; LocalMind answers are mirrored to the right. */
+/* Text labels replace the user and assistant avatars. */
+[data-testid="stChatMessage"] [data-testid^="chatAvatar"] {
+    display:none !important;
+}
 [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) {
-    flex-direction:row-reverse;background:#eaf8f3;border-color:#b9e3d4;
+    background:#eaf8f3;border-color:#b9e3d4;
 }
 [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) [data-testid="stChatMessageContent"] {
     margin-left:auto;margin-right:0
@@ -263,10 +266,26 @@ h1,h2,h3 {color:#20394a}
 [data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]) {
     background:#ffffff;border-color:#cbdced
 }
-[data-testid="stChatMessage"] [data-testid^="chatAvatar"] {
-    width:2.8rem;height:2.8rem;min-width:2.8rem;border-radius:14px;
-    font-size:1.65rem;display:flex;align-items:center;justify-content:center;
-    box-shadow:0 3px 10px rgba(31,55,78,.12)
+.message-label {
+    color:#587286;font-size:12px;font-weight:750;
+    letter-spacing:.04em;margin:0 0 7px 0;
+}
+[data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) .message-label {
+    color:#087b61;
+}
+/* Animated status shown only until the first response tokens arrive. */
+.lm-thinking {
+    display:inline-block;font-size:15px;font-weight:650;
+    background:linear-gradient(100deg,#8aa49b 15%,#0b9878 35%,#a7e6d3 50%,#0b9878 65%,#8aa49b 85%);
+    background-size:220% auto;background-clip:text;-webkit-background-clip:text;
+    color:transparent;-webkit-text-fill-color:transparent;
+    animation:lm-shimmer 1.7s linear infinite;
+}
+@keyframes lm-shimmer {
+    to { background-position:220% center; }
+}
+@media (prefers-reduced-motion: reduce) {
+    .lm-thinking { animation:none; }
 }
 
 /* Light, high-contrast left panel */
@@ -511,6 +530,11 @@ with chat_col:
     if messages:
         for idx, message in enumerate(messages):
             with st.chat_message(message["role"], avatar=("🧑‍🚀" if message["role"] == "user" else "🤖")):
+                st.markdown(
+                    '<div class="message-label">ВЫ</div>' if message["role"] == "user"
+                    else '<div class="message-label">LocalMind</div>',
+                    unsafe_allow_html=True,
+                )
                 st.markdown(message["display"])
                 st.caption(format_timestamp(message.get("created_at")))
                 if message["role"] == "assistant":
@@ -572,6 +596,7 @@ with chat_col:
                 st.stop()
         user_stamp = save_message(active_id, "user", api_text, display_text)
         with st.chat_message("user", avatar="🧑‍🚀"):
+            st.markdown('<div class="message-label">ВЫ</div>', unsafe_allow_html=True)
             st.markdown(display_text)
             st.caption(format_timestamp(user_stamp))
         api_messages = []
@@ -582,7 +607,13 @@ with chat_col:
         if image_payload and api_messages and api_messages[-1]["role"] == "user":
             api_messages[-1]["images"] = [image_payload]
         with st.chat_message("assistant", avatar="🤖"):
-            st.caption(f"Модель выбрана автоматически: {selected_model}")
+            st.markdown('<div class="message-label">LocalMind</div>', unsafe_allow_html=True)
+            # Show an animated status immediately; the first streamed tokens replace it.
+            answer_slot = st.empty()
+            answer_slot.markdown(
+                '<div class="lm-thinking">LocalMind думает</div>',
+                unsafe_allow_html=True,
+            )
             try:
                 response = requests.post(
                     f"{OLLAMA_URL}/api/chat",
@@ -600,16 +631,20 @@ with chat_col:
                             chunk = data.get("message", {}).get("content", "")
                             if chunk:
                                 yield chunk
-                answer = normalize_markdown(st.write_stream(generate()))
+                answer = normalize_markdown(answer_slot.write_stream(generate()))
                 assistant_stamp = save_message(active_id, "assistant", answer, answer)
                 st.caption(format_timestamp(assistant_stamp))
             except requests.exceptions.ConnectionError:
+                answer_slot.empty()
                 st.error("Не удалось подключиться к Ollama.")
             except requests.exceptions.Timeout:
+                answer_slot.empty()
                 st.error("Время ожидания ответа истекло.")
             except requests.exceptions.RequestException as exc:
+                answer_slot.empty()
                 st.error(f"Ошибка Ollama: {exc}")
             except Exception as exc:
+                answer_slot.empty()
                 st.error(f"Ошибка: {exc}")
 
     # Export and global history actions at the bottom of the chat column.
