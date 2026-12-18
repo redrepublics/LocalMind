@@ -1,513 +1,641 @@
 import streamlit as st
 import requests
 import json
+import base64
+import sqlite3
+import os
+import uuid
+from pathlib import Path
 from io import BytesIO
-
-# =========================
-# CONFIG
-# =========================
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 OLLAMA_URL = "http://localhost:11434"
 DEFAULT_MODEL = "qwen3:8b"
+VISION_MODEL = "qwen3-vl:2b"
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB, to limit RAM use on this PC
+APP_VERSION = os.environ.get("LOCALMIND_VERSION", "0.0.3")
 
-st.set_page_config(
-    page_title="LocalMind",
-    page_icon="✦",
-    layout="centered"
-)
+st.set_page_config(page_title="LocalMind", page_icon="✦", layout="wide")
 
-# =========================
-# SESSION STATE
-# =========================
+# Persistent user data lives outside PyInstaller's temporary extraction directory.
+DATA_ROOT = Path(os.environ.get("LOCALAPPDATA") or Path.home()) / "LocalMind" / "data"
+DATA_ROOT.mkdir(parents=True, exist_ok=True)
+DB_PATH = DATA_ROOT / "localmind_history.db"
+LOGO_PATHS = [
+    Path(__file__).resolve().parent / "assets" / "images" / "localmind-logo.png",
+    Path(getattr(__import__("sys"), "_MEIPASS", "")) / "assets" / "images" / "localmind-logo.png",
+    Path(__file__).resolve().parent / "assets" / "images" / "localmind-logo.webp",
+    Path(getattr(__import__("sys"), "_MEIPASS", "")) / "assets" / "images" / "localmind-logo.webp",
+]
+
+def now_local():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def format_timestamp(value):
+    """Показывает локальные дату и время сообщения."""
+    try:
+        return datetime.fromisoformat(value).astimezone().strftime("%d.%m.%Y %H:%M:%S")
+    except (TypeError, ValueError):
+        return value or ""
+
+def db_connect():
+    con = sqlite3.connect(DB_PATH, timeout=30)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA foreign_keys=ON")
+    return con
+
+def init_db():
+    with db_connect() as con:
+        con.executescript("""
+        CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY, title TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+            role TEXT NOT NULL, content TEXT NOT NULL, display TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_messages_conversation
+            ON messages(conversation_id, id);
+        CREATE TABLE IF NOT EXISTS cleanup_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            cleaned_at TEXT NOT NULL, reason TEXT NOT NULL,
+            conversations_deleted INTEGER NOT NULL,
+            messages_deleted INTEGER NOT NULL,
+            size_before INTEGER NOT NULL, size_after INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY, value TEXT NOT NULL
+        );
+        """)
+
+def setting_get(key, default):
+    with db_connect() as con:
+        row = con.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+    if not row:
+        return default
+    try:
+        return json.loads(row["value"])
+    except (ValueError, TypeError):
+        return default
+
+def setting_set(key, value):
+    with db_connect() as con:
+        con.execute("INSERT INTO app_settings(key,value) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (key, json.dumps(value, ensure_ascii=False)))
+
+def db_size():
+    return DB_PATH.stat().st_size if DB_PATH.exists() else 0
+
+def get_models():
+    try:
+        r = requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
+        r.raise_for_status()
+        return [m["name"] for m in r.json().get("models", [])]
+    except requests.RequestException:
+        return []
+
+def is_image_file(uploaded_file):
+    return bool(uploaded_file and Path(uploaded_file.name).suffix.lower() in IMAGE_EXTENSIONS)
+
+
+def choose_model(uploaded_file=None):
+    """Автоматически выбирает Vision-модель для изображений, обычную — для остальных задач."""
+    return VISION_MODEL if is_image_file(uploaded_file) else DEFAULT_MODEL
+
+def list_conversations():
+    with db_connect() as con:
+        return con.execute("SELECT * FROM conversations ORDER BY updated_at DESC").fetchall()
+
+def load_messages(conversation_id):
+    with db_connect() as con:
+        rows = con.execute("SELECT role,content,display,created_at FROM messages "
+                           "WHERE conversation_id=? ORDER BY id", (conversation_id,)).fetchall()
+    return [dict(row) for row in rows]
+
+def create_conversation():
+    cid = str(uuid.uuid4())
+    stamp = now_local()
+    with db_connect() as con:
+        con.execute("INSERT INTO conversations VALUES(?,?,?,?)",
+                    (cid, "Новый диалог", stamp, stamp))
+    return cid
+
+def save_message(cid, role, content, display):
+    stamp = now_local()
+    with db_connect() as con:
+        con.execute("INSERT INTO messages(conversation_id,role,content,display,created_at) "
+                    "VALUES(?,?,?,?,?)", (cid, role, content, display, stamp))
+        con.execute("UPDATE conversations SET updated_at=? WHERE id=?", (stamp, cid))
+        if role == "user":
+            count = con.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=?", (cid,)).fetchone()[0]
+            if count == 1:
+                title = display.strip().replace("\n", " ")[:48] or "Новый диалог"
+                con.execute("UPDATE conversations SET title=? WHERE id=?", (title, cid))
+    return stamp
+
+def delete_conversation(cid, reason="Удаление диалога"):
+    before = db_size()
+    with db_connect() as con:
+        messages = con.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=?", (cid,)).fetchone()[0]
+        exists = con.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone()
+        if not exists:
+            return 0, 0
+        con.execute("DELETE FROM conversations WHERE id=?", (cid,))
+        con.execute("INSERT INTO cleanup_log(cleaned_at,reason,conversations_deleted,messages_deleted,size_before,size_after) "
+                    "VALUES(?,?,?,?,?,?)", (now_local(), reason, 1, messages, before, db_size()))
+    return 1, messages
+
+def cleanup_old():
+    cutoff = datetime.now().astimezone().date() - timedelta(days=int(st.session_state.retention_days))
+    before = db_size()
+    with db_connect() as con:
+        rows = con.execute("SELECT id,updated_at FROM conversations").fetchall()
+        ids = []
+        for row in rows:
+            try:
+                last_date = datetime.fromisoformat(row["updated_at"]).astimezone().date()
+            except ValueError:
+                continue
+            if last_date < cutoff:
+                ids.append(row["id"])
+        if not ids:
+            return 0, 0
+        placeholders = ",".join("?" for _ in ids)
+        msg_count = con.execute(f"SELECT COUNT(*) FROM messages WHERE conversation_id IN ({placeholders})", ids).fetchone()[0]
+        con.execute(f"DELETE FROM conversations WHERE id IN ({placeholders})", ids)
+        con.execute("INSERT INTO cleanup_log(cleaned_at,reason,conversations_deleted,messages_deleted,size_before,size_after) "
+                    "VALUES(?,?,?,?,?,?)", (now_local(), f"Старше {st.session_state.retention_days} календарных дней",
+                                             len(ids), msg_count, before, db_size()))
+    # Rebuild the database outside the deletion transaction to reclaim disk space.
+    with db_connect() as con:
+        con.execute("VACUUM")
+        con.execute("UPDATE cleanup_log SET size_after=? WHERE id=(SELECT MAX(id) FROM cleanup_log)",
+                    (db_size(),))
+    return len(ids), msg_count
+
+def cleanup_all():
+    before = db_size()
+    with db_connect() as con:
+        c = con.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
+        m = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        con.execute("DELETE FROM conversations")
+        con.execute("INSERT INTO cleanup_log(cleaned_at,reason,conversations_deleted,messages_deleted,size_before,size_after) "
+                    "VALUES(?,?,?,?,?,?)", (now_local(), "Полная очистка истории", c, m, before, db_size()))
+    # VACUUM reclaims disk space; cleanup log is preserved.
+    with db_connect() as con:
+        con.execute("VACUUM")
+        con.execute("UPDATE cleanup_log SET size_after=? WHERE id=(SELECT MAX(id) FROM cleanup_log)",
+                    (db_size(),))
+    return c, m
+
+def cleanup_log_rows():
+    with db_connect() as con:
+        return con.execute("SELECT * FROM cleanup_log ORDER BY id DESC LIMIT 50").fetchall()
+
+def extract_file(uploaded_file):
+    name = uploaded_file.name.lower()
+    data = uploaded_file.getvalue()
+    if name.endswith(".pdf"):
+        from pypdf import PdfReader
+        return "\n".join(page.extract_text() or "" for page in PdfReader(BytesIO(data)).pages)
+    if name.endswith(".docx"):
+        from docx import Document
+        return "\n".join(p.text for p in Document(BytesIO(data)).paragraphs)
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1251", errors="replace")
+
+def normalize_markdown(value):
+    value = value.strip()
+    lines = value.splitlines()
+    if len(lines) >= 2 and lines[0].strip().lower() in ("```", "```md", "```markdown") and lines[-1].strip() == "```":
+        return "\n".join(lines[1:-1]).strip()
+    return value
+
+def is_markdown_request(prompt):
+    markers = ("markdown", "формат md", "в формате md", "сделай md", "оформи в md", "файл md", "разметке md")
+    return any(x in prompt.lower() for x in markers)
+
+init_db()
 
 defaults = {
-    "messages": [],
-    "temperature": 0.7,
-    "max_tokens": 2048,
-    "system_prompt": (
-        "Ты полезный AI-ассистент. "
-        "Отвечай на русском языке, понятно и по существу."
-    )
+    "temperature": setting_get("temperature", 0.7),
+    "max_tokens": setting_get("max_tokens", 2048),
+    "system_prompt": setting_get("system_prompt", "Ты полезный AI-ассистент. Отвечай на русском языке, понятно и по существу."),
+    "retention_days": setting_get("retention_days", 30),
+    "max_db_gb": setting_get("max_db_gb", 1.0),
+    "cleanup_prompts": setting_get("cleanup_prompts", True),
+    "active_conversation": None,
+    "confirm_cleanup": False,
+    "confirm_delete_all": False,
 }
-
 for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
 
-
-# =========================
-# OLLAMA
-# =========================
-
-def get_models():
-    try:
-        response = requests.get(
-            f"{OLLAMA_URL}/api/tags",
-            timeout=5
-        )
-        response.raise_for_status()
-
-        return [
-            model["name"]
-            for model in response.json().get("models", [])
-        ]
-
-    except requests.RequestException:
-        return []
-
-
-# =========================
-# FILE READING
-# =========================
-
-def extract_file(uploaded_file):
-    filename = uploaded_file.name.lower()
-    file_bytes = uploaded_file.getvalue()
-
-    # PDF
-    if filename.endswith(".pdf"):
-        try:
-            from pypdf import PdfReader
-
-            reader = PdfReader(BytesIO(file_bytes))
-            return "\n".join(
-                page.extract_text() or ""
-                for page in reader.pages
-            )
-
-        except ImportError:
-            raise ValueError(
-                "Для чтения PDF установи библиотеку: pip install pypdf"
-            )
-
-    # DOCX
-    elif filename.endswith(".docx"):
-        try:
-            from docx import Document
-
-            document = Document(BytesIO(file_bytes))
-            return "\n".join(
-                paragraph.text
-                for paragraph in document.paragraphs
-            )
-
-        except ImportError:
-            raise ValueError(
-                "Для чтения DOCX установи библиотеку: pip install python-docx"
-            )
-
-    # Text and code files
-    else:
-        try:
-            return file_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            return file_bytes.decode("cp1251", errors="replace")
-
-
-def normalize_markdown(text):
-    """Remove an outer Markdown code fence if the whole answer is wrapped in one."""
-    text = text.strip()
-    lines = text.splitlines()
-    if (
-        len(lines) >= 2
-        and lines[0].strip().lower() in ("```", "```md", "```markdown")
-        and lines[-1].strip() == "```"
-    ):
-        return "\n".join(lines[1:-1]).strip()
-    return text
-
-
-def is_markdown_request(prompt):
-    value = prompt.lower()
-    markers = (
-        "markdown", "формат md", "в формате md", "сделай md",
-        "оформи в md", "файл md", "разметке md"
-    )
-    return any(marker in value for marker in markers)
-
-
-# =========================
-# LIGHT UI
-# =========================
-
 st.markdown("""
 <style>
-    .stApp {
-        background: #f5f8fc;
-        color: #26364a;
-    }
+/* Main workspace */
+.stApp {background:#f2f6fa;color:#24384b}
+/* Leave clear space below Streamlit's fixed top toolbar (fullscreen/deploy controls). */
+.block-container {padding-top:4.25rem;padding-bottom:1.5rem;max-width:1600px}
+h1,h2,h3 {color:#20394a}
+[data-testid="stChatMessage"] {
+    background:#ffffff;border:1px solid #dce6ef;border-radius:16px;
+    padding:15px 18px;box-shadow:0 2px 8px rgba(31,55,78,.045);
+    margin:12px 0;width:100%
+}
+/* Human messages stay on the left; LocalMind answers are mirrored to the right. */
+[data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) {
+    flex-direction:row-reverse;background:#eaf8f3;border-color:#b9e3d4;
+}
+[data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-assistant"]) [data-testid="stChatMessageContent"] {
+    margin-left:auto;margin-right:0
+}
+[data-testid="stChatMessage"]:has([data-testid="chatAvatarIcon-user"]) {
+    background:#ffffff;border-color:#cbdced
+}
+[data-testid="stChatMessage"] [data-testid^="chatAvatar"] {
+    width:2.8rem;height:2.8rem;min-width:2.8rem;border-radius:14px;
+    font-size:1.65rem;display:flex;align-items:center;justify-content:center;
+    box-shadow:0 3px 10px rgba(31,55,78,.12)
+}
 
-    .block-container {
-        max-width: 1050px;
-        padding-top: 2rem;
-        padding-bottom: 2rem;
-    }
+/* Light, high-contrast left panel */
+[data-testid="stSidebar"] {background:#e8f0f7;border-right:1px solid #d3e0eb}
+[data-testid="stSidebar"] > div:first-child {background:#e8f0f7}
+[data-testid="stSidebar"] [data-testid="stMarkdownContainer"],
+[data-testid="stSidebar"] label,
+[data-testid="stSidebar"] p,
+[data-testid="stSidebar"] span,
+[data-testid="stSidebar"] small,
+[data-testid="stSidebar"] [data-testid="stCaptionContainer"] {
+    color:#263d52 !important
+}
+[data-testid="stSidebar"] h1,
+[data-testid="stSidebar"] h2,
+[data-testid="stSidebar"] h3 {color:#18364e !important}
+[data-testid="stSidebar"] [data-testid="stImage"] {
+    display:flex;justify-content:center;margin:0 auto 10px
+}
+[data-testid="stSidebar"] [data-testid="stImage"] img {
+    max-width:190px;max-height:145px;object-fit:contain
+}
+[data-testid="stSidebar"] [data-testid="stWidgetLabel"] label {color:#29445b !important}
+[data-testid="stSidebar"] input,
+[data-testid="stSidebar"] textarea,
+[data-testid="stSidebar"] [data-baseweb="select"] > div {
+    background:#ffffff !important;color:#20394a !important;
+    border-color:#c7d6e3 !important
+}
+[data-testid="stSidebar"] .stButton button {
+    width:100%;border-radius:10px;border:1px solid #c5d6e5;
+    background:#ffffff;color:#23445e;font-weight:600
+}
+[data-testid="stSidebar"] .stButton button:hover {
+    border-color:#19a985;color:#087b61;background:#f4fffb
+}
+.contact-card {
+    border-top:1px solid #c4d4e1;margin-top:22px;padding-top:14px;
+    font-size:13px;color:#334f65 !important
+}
+.contact-card a {color:#087f68 !important;text-decoration:none;font-weight:600}
+.small-muted {font-size:12px;color:#526b7e !important}
 
-    h1 {
-        color: #263b55;
-        font-weight: 750;
-        letter-spacing: -1px;
-    }
-
-    .subtitle {
-        color: #8495a9;
-        font-size: 14px;
-        margin-bottom: 25px;
-    }
-
-    .top-panel {
-        background: white;
-        border: 1px solid #e6edf5;
-        border-radius: 16px;
-        padding: 16px 20px;
-        margin-bottom: 20px;
-    }
-
-    div[data-testid="stChatMessage"] {
-        background: white;
-        border: 1px solid #e8eef5;
-        border-radius: 16px;
-        padding: 14px 18px;
-        margin-bottom: 12px;
-    }
-
-    div[data-testid="stChatInput"] {
-        border-radius: 16px;
-    }
-
-    .stButton button {
-        border-radius: 12px;
-    }
-
-    div[data-testid="stFileUploader"] {
-        background: white;
-        border: 1px dashed #b9cde2;
-        border-radius: 14px;
-        padding: 10px;
-    }
-
-    div[data-testid="stExpander"] {
-        background: white;
-        border: 1px solid #e6edf5;
-        border-radius: 14px;
-    }
-
-    .footer {
-        text-align: center;
-        color: #9aabba;
-        font-size: 12px;
-        padding: 20px 0 5px 0;
-    }
+/* Prominent message composer anchored at the bottom of the chat area */
+[data-testid="stChatInput"] {
+    border:2px solid #8fcdbd !important;border-radius:17px !important;
+    background:#ffffff !important;padding:5px !important;
+    box-shadow:0 7px 24px rgba(21,111,91,.12) !important
+}
+[data-testid="stChatInput"] textarea {
+    background:#ffffff !important;color:#20394a !important;
+    font-size:16px !important;min-height:54px !important
+}
+[data-testid="stChatInput"] textarea::placeholder {color:#71879a !important;opacity:1}
+[data-testid="stChatInput"] button {
+    background:#0b9878 !important;color:#ffffff !important;
+    border-radius:12px !important
+}
+[data-testid="stChatInput"]::before {
+    content:"ВАШЕ СООБЩЕНИЕ  ·  Enter — отправить";
+    display:block;color:#27745f;font-size:11px;font-weight:750;
+    letter-spacing:.07em;padding:4px 10px 0
+}
+[data-testid="stFileUploader"] {
+    background:#ffffff;border:1px dashed #a9bdce;border-radius:13px;
+    padding:9px 12px;margin-bottom:10px
+}
 </style>
 """, unsafe_allow_html=True)
 
-
-# =========================
-# HEADER
-# =========================
-
-st.markdown(
-    '<h1>✦ LocalMind</h1>',
-    unsafe_allow_html=True
-)
-
-st.markdown(
-    '<div class="subtitle">'
-    'Твой персональный AI-помощник. Работает локально.'
-    '</div>',
-    unsafe_allow_html=True
-)
-
-
-# =========================
-# MODEL SELECT
-# =========================
-
 models = get_models()
+conversations = list_conversations()
+if st.session_state.active_conversation not in [r["id"] for r in conversations]:
+    st.session_state.active_conversation = conversations[0]["id"] if conversations else create_conversation()
+    conversations = list_conversations()
+active_id = st.session_state.active_conversation
+messages = load_messages(active_id)
 
-if models:
-    if "model_selection" not in st.session_state:
-        st.session_state.model_selection = (
-            DEFAULT_MODEL if DEFAULT_MODEL in models
-            else models[0]
-        )
-
-    if st.session_state.model_selection not in models:
-        st.session_state.model_selection = models[0]
-
-    selected_model = st.selectbox(
-        "Модель",
-        options=models,
-        key="model_selection"
-    )
-else:
-    selected_model = DEFAULT_MODEL
-    st.warning(
-        "Не удалось получить список моделей Ollama. "
-        "Проверь, запущена ли Ollama."
-    )
-
-
-# =========================
-# SETTINGS
-# =========================
-
-with st.expander("⚙️ Настройки модели"):
-
-    st.text_area(
-        "System Prompt",
-        key="system_prompt",
-        height=120
-    )
-
-    col1, col2 = st.columns(2)
-
-    with col1:
-        st.slider(
-            "Temperature",
-            min_value=0.0,
-            max_value=2.0,
-            step=0.05,
-            key="temperature",
-            help="Управляет разнообразием ответов."
-        )
-
-    with col2:
-        st.slider(
-            "Максимум токенов",
-            min_value=128,
-            max_value=8192,
-            step=128,
-            key="max_tokens",
-            help="Максимальная длина ответа модели."
-        )
-
-
-# =========================
-# CHAT HISTORY
-# =========================
-
-st.markdown("### Диалог")
-
-if st.session_state.messages:
-    for index, message in enumerate(st.session_state.messages):
-        with st.chat_message(message["role"]):
-            if message["role"] == "assistant":
-                # Render the complete answer as one formatted Markdown document.
-                with st.container(border=True):
-                    st.markdown(message["display"])
-                    st.download_button(
-                        "📥 Скачать .md",
-                        data=message["display"],
-                        file_name="localmind_answer.md",
-                        mime="text/markdown",
-                        key=f"download_md_{index}"
-                    )
-            else:
-                st.markdown(message["display"])
-else:
+# LEFT CONTROL PANEL
+with st.sidebar:
+    logo = next((p for p in LOGO_PATHS if p.is_file()), None)
+    if logo:
+        st.image(str(logo), use_container_width=True)
+    st.markdown("## LocalMind")
+    st.caption("Думай локально. Создавай свободно.")
+    st.divider()
+    st.markdown("### Модели")
+    if models:
+        st.success("Ollama подключена")
+        st.caption("Автоматический выбор модели:")
+        st.markdown(f"- Текст и документы: `{DEFAULT_MODEL}`")
+        st.markdown(f"- Фотографии и изображения: `{VISION_MODEL}`")
+        missing_models = [name for name in (DEFAULT_MODEL, VISION_MODEL) if name not in models]
+        if missing_models:
+            st.warning("Не найдены модели: " + ", ".join(missing_models))
+    else:
+        st.error("Ollama недоступна")
+        st.caption("Проверь, запущена ли Ollama и доступен ли localhost:11434.")
+    st.divider()
+    st.markdown("### История чатов")
+    if st.button("＋ Новый диалог", use_container_width=True):
+        st.session_state.active_conversation = create_conversation()
+        st.rerun()
+    conversations = list_conversations()
+    if conversations:
+        labels = {r["id"]: f'{r["title"]} · {r["updated_at"][:10]}' for r in conversations}
+        selected_id = st.selectbox("Сохранённые диалоги", list(labels), format_func=lambda x: labels[x],
+                                   index=list(labels).index(active_id) if active_id in labels else 0,
+                                   label_visibility="collapsed")
+        if selected_id != active_id:
+            st.session_state.active_conversation = selected_id
+            st.rerun()
+    with st.expander("⚙️ Настройки", expanded=False):
+        st.markdown("**Параметры модели**")
+        st.text_area("System prompt", key="system_prompt", height=110)
+        st.slider("Temperature", 0.0, 2.0, 0.05, key="temperature")
+        st.slider("Максимум токенов", 128, 8192, 128, key="max_tokens")
+        if st.button("Сохранить настройки модели"):
+            for k in ("system_prompt", "temperature", "max_tokens"):
+                setting_set(k, st.session_state[k])
+            st.toast("Настройки сохранены")
+        st.divider()
+        st.markdown("**Хранение истории**")
+        st.number_input("Срок хранения до предложения очистки (календарных дней)", min_value=1, max_value=3650, key="retention_days")
+        st.number_input("Порог размера базы (ГБ)", min_value=0.1, max_value=100.0, step=0.1, key="max_db_gb")
+        st.checkbox("Показывать предложения об очистке", key="cleanup_prompts")
+        if st.button("Сохранить настройки истории"):
+            for k in ("retention_days", "max_db_gb", "cleanup_prompts"):
+                setting_set(k, st.session_state[k])
+            st.toast("Настройки истории сохранены")
+        st.caption(f"Файл базы: {DB_PATH}")
+        st.caption(f"Текущий размер: {db_size()/1024**3:.3f} ГБ")
+        st.divider()
+        st.markdown("**Журнал очистки**")
+        logs = cleanup_log_rows()
+        if logs:
+            for item in logs[:10]:
+                st.caption(f'{item["cleaned_at"]} · {item["reason"]} · диалогов: {item["conversations_deleted"]}, сообщений: {item["messages_deleted"]}')
+        else:
+            st.caption("Операций очистки пока нет.")
     st.markdown("""
-    <div style="
-        background:white;
-        border:1px solid #e8eef5;
-        border-radius:18px;
-        padding:35px 20px;
-        text-align:center;
-        color:#8495a9;
-        margin:20px 0;
-    ">
-        <div style="font-size:35px;">✦</div>
-        <div style="font-size:18px;color:#405873;font-weight:600;">
-            Привет! Я LocalMind
-        </div>
-        <div style="font-size:14px;margin-top:8px;">
-            Задай вопрос или загрузи файл для анализа.
-        </div>
+    <div class="contact-card">
+      <b>Связаться</b><br>
+      Telegram: <a href="https://t.me/Gerebiov" target="_blank">@Gerebiov</a><br>
+      Email: <a href="mailto:zerebevvladislav@gmail.com">zerebevvladislav@gmail.com</a>
     </div>
     """, unsafe_allow_html=True)
+    st.markdown(f'<div class="small-muted">LocalMind · v{APP_VERSION}</div>', unsafe_allow_html=True)
 
+# MAIN WORKSPACE: chat on the left, attachments in a dedicated right panel.
+chat_col, files_col = st.columns([4.6, 1.25], gap="large")
 
-# =========================
-# FILE UPLOAD
-# =========================
+with files_col:
+    st.markdown(
+        """<div style="background:#ffffff;border:1px solid #dce6ef;border-radius:14px;padding:12px 14px;margin-bottom:8px">
+        <div style="font-weight:700;color:#20394a">📎 Вложения</div>
+        <div style="font-size:12px;color:#71879a;margin-top:3px">Отдельная панель файлов</div>
+        </div>""",
+        unsafe_allow_html=True
+    )
+    st.caption("Файлы для текущего запроса")
+    uploaded_file = st.file_uploader(
+        "Выбрать файл или изображение",
+        type=["txt", "md", "pdf", "docx", "csv", "json", "log", "py", "js",
+              "html", "css", "xml", "yaml", "yml", "sql",
+              "png", "jpg", "jpeg", "webp", "bmp"],
+        label_visibility="collapsed"
+    )
+    analyze_file_clicked = st.button(
+        "Проанализировать вложение",
+        use_container_width=True,
+        disabled=uploaded_file is None
+    )
+    if uploaded_file:
+        st.success("Вложение готово")
+        st.markdown(f"**{uploaded_file.name}**")
+        st.caption(f"{uploaded_file.size / 1024:.1f} КБ")
+        if is_image_file(uploaded_file):
+            st.image(uploaded_file.getvalue(), use_container_width=True)
+    else:
+        st.info("Пока нет прикреплённых файлов.")
 
-uploaded_file = st.file_uploader(
-    "📎 Прикрепить файл для анализа",
-    type=[
-        "txt", "md", "pdf", "docx", "csv",
-        "json", "log", "py", "js", "html",
-        "css", "xml", "yaml", "yml", "sql"
-    ],
-    accept_multiple_files=False
-)
+with chat_col:
+    header_col, action_col = st.columns([7, 1.5])
+    with header_col:
+        st.markdown("## Диалог")
+        st.caption(f"Автовыбор моделей: {DEFAULT_MODEL} для текста · {VISION_MODEL} для изображений · История сохраняется автоматически")
+    with action_col:
+        if st.button("🗑 Очистить чат", help="Удалить только текущий диалог"):
+            st.session_state.confirm_cleanup = True
 
-if uploaded_file:
-    st.caption(f"Выбран файл: {uploaded_file.name}")
+    if st.session_state.confirm_cleanup:
+        st.warning("Удалить текущий диалог без возможности восстановления?")
+        c1, c2 = st.columns(2)
+        with c1:
+            if st.button("Да, удалить этот чат", type="primary"):
+                delete_conversation(active_id, "Ручное удаление текущего диалога")
+                st.session_state.active_conversation = None
+                st.session_state.confirm_cleanup = False
+                st.rerun()
+        with c2:
+            if st.button("Отмена"):
+                st.session_state.confirm_cleanup = False
+                st.rerun()
 
+    # Threshold prompt is advisory only; no automatic deletion.
+    if st.session_state.cleanup_prompts:
+        old_count = 0
+        cutoff = datetime.now().astimezone().date() - timedelta(days=int(st.session_state.retention_days))
+        for row in conversations:
+            try:
+                if datetime.fromisoformat(row["updated_at"]).astimezone().date() < cutoff:
+                    old_count += 1
+            except ValueError:
+                pass
+        too_large = db_size() >= float(st.session_state.max_db_gb) * 1024**3
+        if old_count or too_large:
+            reasons = []
+            if old_count:
+                reasons.append(f"{old_count} диалог(ов) старше {st.session_state.retention_days} календарных дней")
+            if too_large:
+                reasons.append(f"размер базы достиг {st.session_state.max_db_gb:g} ГБ")
+            st.warning("Можно очистить историю: " + "; ".join(reasons) + ". Автоматически ничего не удаляется.")
+            if st.button("Просмотреть и очистить старые диалоги"):
+                st.session_state.show_cleanup_review = True
+        if st.session_state.get("show_cleanup_review", False):
+            st.info(f"Будут удалены только диалоги, к которым не обращались более {st.session_state.retention_days} календарных дней. Журнал очистки останется.")
+            a, b = st.columns(2)
+            with a:
+                if st.button("Подтвердить очистку старых", type="primary"):
+                    deleted, msgs = cleanup_old()
+                    st.session_state.show_cleanup_review = False
+                    st.success(f"Удалено диалогов: {deleted}, сообщений: {msgs}.")
+                    st.rerun()
+            with b:
+                if st.button("Не сейчас"):
+                    st.session_state.show_cleanup_review = False
+                    st.rerun()
 
-# =========================
-# CHAT INPUT
-# =========================
+    # Messages rendered from SQLite
+    messages = load_messages(active_id)
+    if messages:
+        for idx, message in enumerate(messages):
+            with st.chat_message(message["role"], avatar=("🧑‍🚀" if message["role"] == "user" else "🤖")):
+                st.markdown(message["display"])
+                st.caption(format_timestamp(message.get("created_at")))
+                if message["role"] == "assistant":
+                    st.download_button("📥 Скачать ответ .md", message["display"],
+                                       file_name=f"localmind_answer_{idx+1}.md",
+                                       mime="text/markdown", key=f"download_{active_id}_{idx}")
 
+# Root-level chat input is pinned to the bottom of the app viewport by Streamlit.
+# Keeping it outside chat_col prevents it from moving with the conversation content.
 prompt = st.chat_input("Напиши сообщение...")
 
-if prompt or (uploaded_file and st.button("Проанализировать файл")):
+with chat_col:
+    if prompt or (uploaded_file and analyze_file_clicked):
+        if not models:
+            st.error("Ollama недоступна. Проверь её работу.")
+            st.stop()
+        image_payload = None
+        image_attached = is_image_file(uploaded_file)
+        selected_model = choose_model(uploaded_file)
 
-    if not models:
-        st.error("Ollama недоступна. Проверь её работу.")
-        st.stop()
-
-    user_prompt = prompt or "Проанализируй загруженный файл и подробно объясни его содержание."
-
-    display_text = user_prompt
-    api_text = user_prompt
-
-    if prompt and is_markdown_request(prompt):
-        api_text += (
-            "\n\nФормат ответа: выведи весь результат как единый Markdown-документ. "
-            "Используй заголовки, списки, таблицы и блоки кода по необходимости. "
-            "Не оборачивай весь документ во внешний блок ```markdown. "
-            "Не разбивай документ на несколько отдельных сообщений."
-        )
-
-    # Read uploaded file
-    if uploaded_file:
-        try:
-            file_text = extract_file(uploaded_file)
-
-            if not file_text.strip():
-                st.error("В файле не удалось найти текст.")
-                st.stop()
-
-            # Limit input size
-            max_chars = 40000
-
-            if len(file_text) > max_chars:
-                file_text = file_text[:max_chars]
-                st.warning(
-                    "Файл большой. Для анализа использована "
-                    "только первая часть текста (40 000 символов)."
-                )
-
-            api_text += (
-                f"\n\nСодержимое файла {uploaded_file.name}:\n"
-                f"```text\n{file_text}\n```"
-            )
-
-            display_text += f"\n\n📎 **Файл:** {uploaded_file.name}"
-
-        except Exception as e:
-            st.error(f"Ошибка чтения файла: {e}")
+        if selected_model not in models:
+            st.error(f"Для этой задачи не найдена модель `{selected_model}`. Установи её через Ollama и повтори запрос.")
             st.stop()
 
-    # Save user message
-    st.session_state.messages.append({
-        "role": "user",
-        "content": api_text,
-        "display": display_text
-    })
-
-    with st.chat_message("user"):
-        st.markdown(display_text)
-
-    # Prepare conversation for Ollama
-    api_messages = []
-
-    if st.session_state.system_prompt.strip():
-        api_messages.append({
-            "role": "system",
-            "content": st.session_state.system_prompt
-        })
-
-    for message in st.session_state.messages:
-        api_messages.append({
-            "role": message["role"],
-            "content": message["content"]
-        })
-
-    # Generate answer
-    with st.chat_message("assistant"):
-        try:
-            response = requests.post(
-                f"{OLLAMA_URL}/api/chat",
-                json={
-                    "model": selected_model,
-                    "messages": api_messages,
-                    "options": {
-                        "temperature": st.session_state.temperature,
-                        "num_predict": st.session_state.max_tokens
-                    },
-                    "stream": True
-                },
-                stream=True,
-                timeout=(10, 600)
-            )
-
-            response.raise_for_status()
-
-            def generate():
-                for line in response.iter_lines():
-                    if line:
-                        data = json.loads(line)
-
-                        text = data.get(
-                            "message", {}
-                        ).get("content", "")
-
-                        if text:
-                            yield text
-
-            answer = st.write_stream(generate())
-            answer = normalize_markdown(answer)
-
-            st.session_state.messages.append({
-                "role": "assistant",
-                "content": answer,
-                "display": answer
-            })
-
-        except requests.exceptions.ConnectionError:
-            st.error("Не удалось подключиться к Ollama.")
-
-        except requests.exceptions.Timeout:
-            st.error("Время ожидания ответа истекло.")
-
-        except requests.exceptions.RequestException as e:
-            st.error(f"Ошибка Ollama: {e}")
-
-        except Exception as e:
-            st.error(f"Ошибка: {e}")
-
-
-# =========================
-# BOTTOM
-# =========================
-
-st.divider()
-
-col1, col2 = st.columns(2)
-
-with col1:
-    if st.button("🗑 Очистить диалог"):
-        st.session_state.messages = []
-        st.rerun()
-
-with col2:
-    if st.session_state.messages:
-        export = json.dumps(
-            st.session_state.messages,
-            ensure_ascii=False,
-            indent=2
+        user_prompt = prompt or (
+            "Проанализируй изображение и подробно опиши, что на нём изображено."
+            if image_attached else
+            "Проанализируй загруженный файл и подробно объясни его содержание."
         )
+        display_text = user_prompt
+        api_text = user_prompt
 
-        st.download_button(
-            "📥 Экспорт переписки",
-            data=export,
-            file_name="localmind.json",
-            mime="application/json"
-        )
+        if prompt and is_markdown_request(prompt):
+            api_text += ("\n\nФормат ответа: выведи результат как единый Markdown-документ. "
+                         "Используй заголовки, списки, таблицы и блоки кода. Не оборачивай весь документ во внешний ```markdown.")
 
-st.markdown(
-    '<div class="footer">LocalMind · Powered by Ollama · Local AI</div>',
-    unsafe_allow_html=True
-)
+        if uploaded_file:
+            try:
+                if image_attached:
+                    image_bytes = uploaded_file.getvalue()
+                    if len(image_bytes) > MAX_IMAGE_BYTES:
+                        st.error("Изображение больше 10 МБ. Уменьши его размер и загрузи повторно.")
+                        st.stop()
+                    image_payload = base64.b64encode(image_bytes).decode("ascii")
+                    api_text += f"\n\nПрикреплено изображение: {uploaded_file.name}"
+                    display_text += f"\n\n🖼️ **Изображение:** {uploaded_file.name}"
+                else:
+                    file_text = extract_file(uploaded_file)
+                    if not file_text.strip():
+                        st.error("В файле не удалось найти текст. Если это скан PDF, сначала преобразуй нужную страницу в изображение.")
+                        st.stop()
+                    if len(file_text) > 40000:
+                        file_text = file_text[:40000]
+                        st.warning("Файл большой: использована первая часть (40 000 символов).")
+                    api_text += f"\n\nСодержимое файла {uploaded_file.name}:\n```text\n{file_text}\n```"
+                    display_text += f"\n\n📎 **Файл:** {uploaded_file.name}"
+            except Exception as exc:
+                st.error(f"Ошибка чтения вложения: {exc}")
+                st.stop()
+        user_stamp = save_message(active_id, "user", api_text, display_text)
+        with st.chat_message("user", avatar="🧑‍🚀"):
+            st.markdown(display_text)
+            st.caption(format_timestamp(user_stamp))
+        api_messages = []
+        if st.session_state.system_prompt.strip():
+            api_messages.append({"role": "system", "content": st.session_state.system_prompt})
+        for item in load_messages(active_id):
+            api_messages.append({"role": item["role"], "content": item["content"]})
+        if image_payload and api_messages and api_messages[-1]["role"] == "user":
+            api_messages[-1]["images"] = [image_payload]
+        with st.chat_message("assistant", avatar="🤖"):
+            st.caption(f"Модель выбрана автоматически: {selected_model}")
+            try:
+                response = requests.post(
+                    f"{OLLAMA_URL}/api/chat",
+                    json={"model": selected_model, "messages": api_messages,
+                          "options": {"temperature": st.session_state.temperature,
+                                      "num_predict": st.session_state.max_tokens},
+                          "stream": True},
+                    stream=True, timeout=(10, 600)
+                )
+                response.raise_for_status()
+                def generate():
+                    for line in response.iter_lines():
+                        if line:
+                            data = json.loads(line)
+                            chunk = data.get("message", {}).get("content", "")
+                            if chunk:
+                                yield chunk
+                answer = normalize_markdown(st.write_stream(generate()))
+                assistant_stamp = save_message(active_id, "assistant", answer, answer)
+                st.caption(format_timestamp(assistant_stamp))
+            except requests.exceptions.ConnectionError:
+                st.error("Не удалось подключиться к Ollama.")
+            except requests.exceptions.Timeout:
+                st.error("Время ожидания ответа истекло.")
+            except requests.exceptions.RequestException as exc:
+                st.error(f"Ошибка Ollama: {exc}")
+            except Exception as exc:
+                st.error(f"Ошибка: {exc}")
+
+    # Export and global history actions at the bottom of the chat column.
+    bottom1, bottom2 = st.columns([1, 1])
+    with bottom1:
+        current_export = load_messages(active_id)
+        if current_export:
+            st.download_button("📤 Экспорт текущего диалога (JSON)",
+                               json.dumps(current_export, ensure_ascii=False, indent=2),
+                               file_name="localmind_chat.json", mime="application/json")
+    with bottom2:
+        if st.button("⚠️ Очистить всю историю"):
+            st.session_state.confirm_delete_all = True
+    if st.session_state.confirm_delete_all:
+        st.error("Это удалит все диалоги и сообщения. Журнал операций очистки сохранится.")
+        yes, no = st.columns(2)
+        with yes:
+            if st.button("Подтверждаю полную очистку", type="primary"):
+                c, m = cleanup_all()
+                st.session_state.active_conversation = create_conversation()
+                st.session_state.confirm_delete_all = False
+                st.success(f"Удалено диалогов: {c}, сообщений: {m}.")
+                st.rerun()
+        with no:
+            if st.button("Отмена полной очистки"):
+                st.session_state.confirm_delete_all = False
+                st.rerun()
+
+st.markdown('<div style="text-align:center;color:#91a4aa;font-size:12px;padding:16px">LocalMind · Powered by Ollama · Local AI</div>', unsafe_allow_html=True)
