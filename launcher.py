@@ -23,7 +23,6 @@ else:
 
 APP_FILE = RESOURCE_DIR / "app.py"
 VERSION_FILE = RESOURCE_DIR / "version.txt"
-DEFAULT_MODEL = "qwen3:8b"
 OLLAMA_DOWNLOAD_URL = "https://ollama.com/download"
 try:
     APP_VERSION = VERSION_FILE.read_text(encoding="utf-8").strip()
@@ -33,6 +32,7 @@ except Exception:
 HOST = "127.0.0.1"
 PORT = 8501
 OLLAMA_PORT = 11434
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").strip().rstrip("/")
 
 mutex_handle = None
 
@@ -150,10 +150,20 @@ def offer_ollama_install():
 
 
 def check_model(ollama_exe):
-    """Start an installed Ollama service if needed, then check local model tags."""
-    logger.info("Проверка установленной модели %s.", DEFAULT_MODEL)
-    if not port_is_open(OLLAMA_PORT):
-        logger.info("Служба Ollama не запущена; запускается установленная служба.")
+    """Ensure the configured Ollama endpoint responds and has at least one model."""
+    from urllib.parse import urlparse
+
+    parsed = urlparse(OLLAMA_URL)
+    is_local = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    local_port = parsed.port or 11434
+
+    if is_local and not port_is_open(local_port):
+        if not ollama_exe:
+            raise RuntimeError(
+                "Локальная Ollama не запущена и исполняемый файл Ollama не найден. "
+                "Запусти Ollama или укажи доступный OLLAMA_URL."
+            )
+        logger.info("Локальная служба Ollama не запущена; запускается установленная служба.")
         try:
             subprocess.Popen(
                 [ollama_exe, "serve"],
@@ -163,60 +173,56 @@ def check_model(ollama_exe):
             )
         except Exception as error:
             raise RuntimeError(
-                "Ollama установлена, но её службу не удалось запустить.\n\n"
-                "Запусти Ollama вручную и повтори запуск LocalMind."
+                "Ollama установлена, но её службу не удалось запустить. "
+                "Запусти Ollama вручную и повтори запуск."
             ) from error
         for _ in range(20):
-            if port_is_open(OLLAMA_PORT):
+            if port_is_open(local_port):
                 break
             time.sleep(1)
 
-    if not port_is_open(OLLAMA_PORT):
-        raise RuntimeError(
-            "Ollama установлена, но локальный сервис недоступен.\n\n"
-            "Запусти Ollama вручную и повтори запуск LocalMind."
-        )
-
     try:
-        with urllib.request.urlopen(
-            f"http://127.0.0.1:{OLLAMA_PORT}/api/tags", timeout=5
-        ) as response:
+        with urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=5) as response:
             payload = response.read().decode("utf-8")
         installed_models = [
             item.get("name", "")
             for item in __import__("json").loads(payload).get("models", [])
+            if item.get("name")
         ]
     except Exception as error:
         raise RuntimeError(
-            "Не удалось проверить список моделей Ollama.\n\n"
-            "Проверь, что Ollama работает, и повтори запуск."
+            f"Не удалось подключиться к Ollama: {OLLAMA_URL}. "
+            "Проверь адрес сервиса и повтори запуск."
         ) from error
 
-    if DEFAULT_MODEL not in installed_models:
-        message = (
-            f"LocalMind не может запуститься: модель {DEFAULT_MODEL} не установлена.\n\n"
-            "Чтобы установить её самостоятельно, открой PowerShell и выполни:\n\n"
-            f"ollama pull {DEFAULT_MODEL}\n\n"
-            "LocalMind не скачивает и не устанавливает модели автоматически."
-        )
+    if not installed_models:
         ctypes.windll.user32.MessageBoxW(
-            None, message, "LocalMind — модель не найдена", 0x40
+            None,
+            "Ollama доступна, но в ней пока нет установленных моделей. "
+            "Добавь модель через Ollama и повтори запуск.",
+            "LocalMind — модели не найдены",
+            0x40,
         )
         return False
 
-    logger.info("Модель %s найдена.", DEFAULT_MODEL)
+    logger.info("Ollama доступна: %s. Найдено моделей: %s",
+                OLLAMA_URL, len(installed_models))
     return True
 
 
 def check_ollama_and_model():
-    logger.info("Проверка установки Ollama.")
+    logger.info("Проверка Ollama по адресу %s.", OLLAMA_URL)
     ollama_exe = find_ollama()
-    if not ollama_exe:
-        logger.warning("Ollama не найдена.")
-        offer_ollama_install()
-        return False
-    logger.info("Ollama найдена: %s", ollama_exe)
-    return check_model(ollama_exe)
+    try:
+        return check_model(ollama_exe)
+    except RuntimeError:
+        if not ollama_exe and OLLAMA_URL in (
+            "http://127.0.0.1:11434", "http://localhost:11434"
+        ):
+            logger.warning("Локальная Ollama не найдена.")
+            offer_ollama_install()
+            return False
+        raise
 
 
 # =========================

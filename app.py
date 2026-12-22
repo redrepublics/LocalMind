@@ -10,9 +10,11 @@ from io import BytesIO
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-OLLAMA_URL = "http://localhost:11434"
-DEFAULT_MODEL = "qwen3:8b"
-VISION_MODEL = "qwen3-vl:2b"
+# Ollama connection and model defaults are configurable per environment.
+# If OLLAMA_URL is not supplied, try common native/Docker addresses.
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "").strip().rstrip("/")
+DEFAULT_MODEL = os.environ.get("DEFAULT_MODEL", "").strip()
+VISION_MODEL = os.environ.get("VISION_MODEL", "").strip()
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB, to limit RAM use on this PC
 def load_app_version():
@@ -106,12 +108,37 @@ def db_size():
     return DB_PATH.stat().st_size if DB_PATH.exists() else 0
 
 def get_models():
-    try:
-        r = requests.get(f"{OLLAMA_URL}/api/tags", timeout=5)
-        r.raise_for_status()
-        return [m["name"] for m in r.json().get("models", [])]
-    except requests.RequestException:
-        return []
+    """Discover Ollama and its installed models without assuming a fixed host."""
+    global OLLAMA_URL
+    candidates = [OLLAMA_URL] if OLLAMA_URL else [
+        "http://ollama:11434",
+        "http://host.docker.internal:11434",
+        "http://127.0.0.1:11434",
+        "http://localhost:11434",
+    ]
+    seen = set()
+    for base_url in candidates:
+        base_url = base_url.rstrip("/")
+        if not base_url or base_url in seen:
+            continue
+        seen.add(base_url)
+        try:
+            response = requests.get(f"{base_url}/api/tags", timeout=4)
+            response.raise_for_status()
+            OLLAMA_URL = base_url
+            return [item.get("name", "") for item in response.json().get("models", [])
+                    if item.get("name")]
+        except requests.RequestException:
+            continue
+    return []
+
+
+def configured_model(setting_key, env_value, available_models):
+    """Use env override, then saved preference, then the first installed model."""
+    if not available_models:
+        return ""
+    requested = setting_get(setting_key, "") or env_value
+    return requested if requested in available_models else available_models[0]
 
 def is_image_file(uploaded_file):
     return bool(uploaded_file and Path(uploaded_file.name).suffix.lower() in IMAGE_EXTENSIONS)
@@ -369,6 +396,18 @@ h1,h2,h3 {color:#20394a}
 """, unsafe_allow_html=True)
 
 models = get_models()
+DEFAULT_MODEL = configured_model("text_model", DEFAULT_MODEL, models)
+VISION_MODEL = configured_model("vision_model", VISION_MODEL, models)
+
+if "text_model_select" not in st.session_state:
+    st.session_state.text_model_select = DEFAULT_MODEL
+elif st.session_state.text_model_select not in models:
+    st.session_state.text_model_select = DEFAULT_MODEL
+if "vision_model_select" not in st.session_state:
+    st.session_state.vision_model_select = VISION_MODEL
+elif st.session_state.vision_model_select not in models:
+    st.session_state.vision_model_select = VISION_MODEL
+
 conversations = list_conversations()
 if st.session_state.active_conversation not in [r["id"] for r in conversations]:
     st.session_state.active_conversation = conversations[0]["id"] if conversations else create_conversation()
@@ -381,21 +420,32 @@ with st.sidebar:
     logo = next((p for p in LOGO_PATHS if p.is_file()), None)
     if logo:
         st.image(str(logo), use_container_width=True)
-    st.markdown("## LocalMind")
-    st.caption("Думай локально. Создавай свободно.")
     st.divider()
-    st.markdown("### Модели")
+    st.markdown("### Ollama")
     if models:
-        st.success("Ollama подключена")
-        st.caption("Автоматический выбор модели:")
-        st.markdown(f"- Текст и документы: `{DEFAULT_MODEL}`")
-        st.markdown(f"- Фотографии и изображения: `{VISION_MODEL}`")
-        missing_models = [name for name in (DEFAULT_MODEL, VISION_MODEL) if name not in models]
-        if missing_models:
-            st.warning("Не найдены модели: " + ", ".join(missing_models))
+        st.markdown(
+            '<div style="font-size:15px;font-weight:700">'
+            'Ollama <span style="color:#16a34a;font-weight:900">ON</span></div>',
+            unsafe_allow_html=True,
+        )
+        st.caption(f"Подключение: {OLLAMA_URL}")
+        st.selectbox("Модель для текста и документов", models,
+                     key="text_model_select")
+        st.selectbox("Модель для изображений", models,
+                     key="vision_model_select")
+        DEFAULT_MODEL = st.session_state.text_model_select
+        VISION_MODEL = st.session_state.vision_model_select
+        if st.button("Сохранить выбор моделей"):
+            setting_set("text_model", DEFAULT_MODEL)
+            setting_set("vision_model", VISION_MODEL)
+            st.toast("Выбор моделей сохранён")
     else:
-        st.error("Ollama недоступна")
-        st.caption("Проверь, запущена ли Ollama и доступен ли localhost:11434.")
+        st.markdown(
+            '<div style="font-size:15px;font-weight:700">'
+            'Ollama <span style="color:#dc2626;font-weight:900">OFF</span></div>',
+            unsafe_allow_html=True,
+        )
+        st.caption("Сервис недоступен. Проверь Ollama и настройку OLLAMA_URL.")
     st.divider()
     st.markdown("### История чатов")
     if st.button("＋ Новый диалог", use_container_width=True):
@@ -441,8 +491,8 @@ with st.sidebar:
     st.markdown("""
     <div class="contact-card">
       <b>Связаться</b><br>
-      Telegram: <a href="https://t.me/Gerebiov" target="_blank">@Gerebiov</a><br>
-      Email: <a href="mailto:zerebevvladislav@gmail.com">zerebevvladislav@gmail.com</a>
+      <span aria-hidden="true">✈️</span> Telegram: <a href="https://t.me/Gerebiov" target="_blank" rel="noopener noreferrer">@Gerebiov</a><br>
+      <span aria-hidden="true">✉️</span> Email: <a href="mailto:zerebevvladislav@gmail.com">zerebevvladislav@gmail.com</a>
     </div>
     """, unsafe_allow_html=True)
     st.markdown(f'<div class="small-muted">LocalMind · v{APP_VERSION}</div>', unsafe_allow_html=True)
@@ -484,7 +534,7 @@ with chat_col:
     header_col, action_col = st.columns([7, 1.5])
     with header_col:
         st.markdown("## Диалог")
-        st.caption(f"Автовыбор моделей: {DEFAULT_MODEL} для текста · {VISION_MODEL} для изображений · История сохраняется автоматически")
+        st.caption(f"Модели: {DEFAULT_MODEL or 'не выбрана'} для текста · {VISION_MODEL or 'не выбрана'} для изображений · История сохраняется автоматически")
     with action_col:
         if st.button("🗑 Очистить чат", help="Удалить только текущий диалог"):
             st.session_state.confirm_cleanup = True
