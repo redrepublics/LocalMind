@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import requests
 import json
 import base64
@@ -174,11 +175,104 @@ def init_db():
             user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
             PRIMARY KEY(user_id, key)
         );
+        CREATE TABLE IF NOT EXISTS auth_sessions (
+            token_hash TEXT PRIMARY KEY,
+            username TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_auth_sessions_expiry ON auth_sessions(expires_at);
         """)
         cols = {row["name"] for row in con.execute("PRAGMA table_info(conversations)")}
         if "owner_id" not in cols:
             con.execute("ALTER TABLE conversations ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
         con.execute("CREATE INDEX IF NOT EXISTS idx_conversations_owner ON conversations(owner_id, updated_at DESC)")
+
+AUTH_COOKIE_NAME = "localmind_auth"
+AUTH_SESSION_DAYS = 30
+
+
+def browser_cookie_value():
+    """Read the persistent browser cookie supplied by Streamlit's request context."""
+    try:
+        return st.context.cookies.get(AUTH_COOKIE_NAME, "")
+    except Exception:
+        return ""
+
+
+def render_auth_cookie(token, max_age):
+    """Set/clear the browser cookie and reload so the next request is authenticated."""
+    try:
+        forwarded_proto = st.context.headers.get("X-Forwarded-Proto", "")
+    except Exception:
+        forwarded_proto = ""
+    secure = " Secure;" if forwarded_proto.lower() == "https" else ""
+    # Token is generated with token_urlsafe and therefore safe to interpolate here.
+    components.html(
+        f"""<script>
+        const cookie = "{AUTH_COOKIE_NAME}={token}; Path=/; Max-Age={int(max_age)}; SameSite=Lax;{secure}";
+        window.parent.document.cookie = cookie;
+        window.parent.location.reload();
+        </script>""",
+        height=0,
+        width=0,
+    )
+
+
+def create_auth_session(username):
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    expires_at = (datetime.now().astimezone() + timedelta(days=AUTH_SESSION_DAYS)).isoformat(timespec="seconds")
+    with db_connect() as con:
+        con.execute(
+            "INSERT INTO auth_sessions(token_hash,username,expires_at,created_at) VALUES(?,?,?,?)",
+            (token_hash, username, expires_at, now_local()),
+        )
+        con.execute("DELETE FROM auth_sessions WHERE expires_at < ?", (now_local(),))
+    return token
+
+
+def validate_auth_session(token, current_users):
+    if not token:
+        return None
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with db_connect() as con:
+        row = con.execute(
+            "SELECT username,expires_at FROM auth_sessions WHERE token_hash=?",
+            (token_hash,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        if datetime.fromisoformat(row["expires_at"]) <= datetime.now().astimezone():
+            revoke_auth_session(token)
+            return None
+    except (TypeError, ValueError):
+        revoke_auth_session(token)
+        return None
+    username = row["username"]
+    if username not in current_users:
+        revoke_auth_session(token)
+        return None
+    return username
+
+
+def revoke_auth_session(token):
+    if not token:
+        return
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    with db_connect() as con:
+        con.execute("DELETE FROM auth_sessions WHERE token_hash=?", (token_hash,))
+
+
+def logout_and_clear():
+    token = st.session_state.get("auth_token") or browser_cookie_value()
+    revoke_auth_session(token)
+    for key in list(st.session_state.keys()):
+        del st.session_state[key]
+    render_auth_cookie("", 0)
+    st.stop()
+
 
 def setting_get(user_id, key, default):
     with db_connect() as con:
@@ -387,13 +481,27 @@ if not users:
                 st.error(str(exc))
     st.stop()
 
+current_users = read_users()
 active_username = st.session_state.get("authenticated_user")
-if active_username:
-    current_users = read_users()
-    if active_username not in current_users:
-        for key in list(st.session_state.keys()):
-            del st.session_state[key]
-        active_username = None
+active_token = st.session_state.get("auth_token")
+
+# Recover authentication from the persistent browser cookie after app/container restarts.
+if not active_username:
+    browser_token = browser_cookie_value()
+    restored_username = validate_auth_session(browser_token, current_users)
+    if restored_username:
+        active_username = restored_username
+        active_token = browser_token
+        st.session_state.authenticated_user = restored_username
+        st.session_state.auth_token = browser_token
+        st.session_state.authenticated_role = current_users[restored_username]["status"]
+
+if active_username and active_username not in current_users:
+    revoke_auth_session(active_token or browser_cookie_value())
+    for key in list(st.session_state.keys()):
+        del st.session_state[key]
+    active_username = None
+    active_token = None
 
 if not active_username:
     st.title("✦ LocalMind")
@@ -405,10 +513,13 @@ if not active_username:
     if login_submit:
         record = read_users().get(login_name.strip())
         if record and hmac.compare_digest(login_password, record["password"]):
+            token = create_auth_session(login_name.strip())
             st.session_state.authenticated_user = login_name.strip()
             st.session_state.authenticated_role = record["status"]
+            st.session_state.auth_token = token
             st.session_state.active_conversation = None
-            st.rerun()
+            render_auth_cookie(token, AUTH_SESSION_DAYS * 24 * 60 * 60)
+            st.stop()
         else:
             st.error("Неверный логин или пароль.")
     st.stop()
@@ -574,10 +685,6 @@ with st.sidebar:
     logo = next((p for p in LOGO_PATHS if p.is_file()), None)
     if logo:
         st.image(str(logo), use_container_width=True)
-    if st.button("Выйти из аккаунта", use_container_width=True):
-        for key in list(st.session_state.keys()):
-            del st.session_state[key]
-        st.rerun()
     if current_role == "admin":
         with st.expander("👥 Управление пользователями", expanded=False):
             with st.form("add_user_form", clear_on_submit=True):
@@ -679,10 +786,12 @@ chat_col, files_col = st.columns([4.6, 1.25], gap="large")
 
 with files_col:
     st.markdown(
-        f'<div style="background:#ffffff;border:1px solid #dce6ef;border-radius:14px;padding:12px 14px;margin-bottom:12px">'
+        f'<div style="background:#ffffff;border:1px solid #dce6ef;border-radius:14px;padding:12px 14px;margin-bottom:8px">'
         f'<b>Здравствуйте, {safe_current_user}!</b><br><span style="font-size:12px;color:#71879a">Роль: {current_role}</span></div>',
         unsafe_allow_html=True
     )
+    if st.button("Выйти из аккаунта", use_container_width=True, key="greeting_logout"):
+        logout_and_clear()
     st.markdown(
         """<div style="background:#ffffff;border:1px solid #dce6ef;border-radius:14px;padding:12px 14px;margin-bottom:8px">
         <div style="font-weight:700;color:#20394a">📎 Вложения</div>
