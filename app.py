@@ -15,7 +15,19 @@ DEFAULT_MODEL = "qwen3:8b"
 VISION_MODEL = "qwen3-vl:2b"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB, to limit RAM use on this PC
-APP_VERSION = os.environ.get("LOCALMIND_VERSION", "0.0.3")
+def load_app_version():
+    """Read the displayed application version from VERSION.txt beside app.py."""
+    version_file = Path(__file__).resolve().parent / "VERSION.txt"
+    try:
+        version = version_file.read_text(encoding="utf-8").strip()
+        if version:
+            return version
+    except OSError:
+        pass
+    return os.environ.get("LOCALMIND_VERSION", "0.0.3")
+
+
+APP_VERSION = load_app_version()
 
 st.set_page_config(page_title="LocalMind", page_icon="✦", layout="wide")
 
