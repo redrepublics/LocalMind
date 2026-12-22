@@ -5,6 +5,10 @@ import base64
 import sqlite3
 import os
 import uuid
+import hashlib
+import hmac
+import secrets
+import html
 from pathlib import Path
 from io import BytesIO
 from datetime import datetime, timedelta
@@ -55,6 +59,91 @@ def format_timestamp(value):
     except (TypeError, ValueError):
         return value or ""
 
+
+USERS_FILE = Path(os.environ.get("LOCALMIND_USERS_FILE", Path(__file__).resolve().parent / "users.yaml"))
+
+def read_users():
+    """Read the simple users.yaml file without requiring an external YAML package.
+
+    Supported format:
+    users:
+      - username: "demo"
+        password: "demo"
+        status: "admin"
+    """
+    users = {}
+    if not USERS_FILE.exists():
+        return users
+
+    current = {}
+    for raw in USERS_FILE.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line == "users:":
+            continue
+        if line.startswith("- "):
+            if current:
+                username = current.get("username", "")
+                status = current.get("status", "")
+                if username and status in ("admin", "user") and "password" in current:
+                    users[username] = {"password": current["password"], "status": status}
+            current = {}
+            line = line[2:].strip()
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        key, value = key.strip(), value.strip()
+        if key in ("username", "password", "status"):
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                quote = value[0]
+                value = value[1:-1]
+                if quote == '"':
+                    try:
+                        value = json.loads('"' + value + '"')
+                    except json.JSONDecodeError:
+                        pass
+            current[key] = value
+
+    if current:
+        username = current.get("username", "")
+        status = current.get("status", "")
+        if username and status in ("admin", "user") and "password" in current:
+            users[username] = {"password": current["password"], "status": status}
+    return users
+
+
+def _yaml_quote(value):
+    return json.dumps(str(value), ensure_ascii=False)
+
+
+def write_users(users):
+    USERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# LocalMind demo users. Passwords are stored as plain text.", "users:"]
+    for username, item in sorted(users.items()):
+        lines.extend([
+            f"  - username: {_yaml_quote(username)}",
+            f"    password: {_yaml_quote(item['password'])}",
+            f"    status: {_yaml_quote(item['status'])}",
+        ])
+    temp = USERS_FILE.with_suffix(".yaml.tmp")
+    temp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    temp.replace(USERS_FILE)
+
+
+def add_user(username, password, status):
+    username = username.strip()
+    if not username or any(ch in username for ch in "\r\n") or len(username) > 64:
+        raise ValueError("Логин должен быть длиной до 64 символов и не содержать переносы строк.")
+    if not password:
+        raise ValueError("Укажи пароль.")
+    if status not in ("admin", "user"):
+        raise ValueError("Недопустимая роль.")
+    users = read_users()
+    if username in users:
+        raise ValueError("Пользователь с таким логином уже существует.")
+    users[username] = {"password": password, "status": status}
+    write_users(users)
+
+
 def db_connect():
     con = sqlite3.connect(DB_PATH, timeout=30)
     con.row_factory = sqlite3.Row
@@ -74,23 +163,29 @@ def init_db():
             role TEXT NOT NULL, content TEXT NOT NULL, display TEXT NOT NULL,
             created_at TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS idx_messages_conversation
-            ON messages(conversation_id, id);
+        CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, id);
         CREATE TABLE IF NOT EXISTS cleanup_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            cleaned_at TEXT NOT NULL, reason TEXT NOT NULL,
-            conversations_deleted INTEGER NOT NULL,
-            messages_deleted INTEGER NOT NULL,
+            id INTEGER PRIMARY KEY AUTOINCREMENT, cleaned_at TEXT NOT NULL, reason TEXT NOT NULL,
+            conversations_deleted INTEGER NOT NULL, messages_deleted INTEGER NOT NULL,
             size_before INTEGER NOT NULL, size_after INTEGER NOT NULL
         );
-        CREATE TABLE IF NOT EXISTS app_settings (
-            key TEXT PRIMARY KEY, value TEXT NOT NULL
+        CREATE TABLE IF NOT EXISTS app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS user_settings (
+            user_id TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL,
+            PRIMARY KEY(user_id, key)
         );
         """)
+        cols = {row["name"] for row in con.execute("PRAGMA table_info(conversations)")}
+        if "owner_id" not in cols:
+            con.execute("ALTER TABLE conversations ADD COLUMN owner_id TEXT NOT NULL DEFAULT 'legacy'")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_conversations_owner ON conversations(owner_id, updated_at DESC)")
 
-def setting_get(key, default):
+def setting_get(user_id, key, default):
     with db_connect() as con:
-        row = con.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
+        row = con.execute("SELECT value FROM user_settings WHERE user_id=? AND key=?",
+                          (user_id, key)).fetchone()
+        if row is None and user_id == "legacy":
+            row = con.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
     if not row:
         return default
     try:
@@ -98,11 +193,19 @@ def setting_get(key, default):
     except (ValueError, TypeError):
         return default
 
-def setting_set(key, value):
+def setting_set(user_id, key, value):
     with db_connect() as con:
-        con.execute("INSERT INTO app_settings(key,value) VALUES(?,?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                    (key, json.dumps(value, ensure_ascii=False)))
+        con.execute("INSERT INTO user_settings(user_id,key,value) VALUES(?,?,?) "
+                    "ON CONFLICT(user_id,key) DO UPDATE SET value=excluded.value",
+                    (user_id, key, json.dumps(value, ensure_ascii=False)))
+
+def assign_legacy_data(username):
+    with db_connect() as con:
+        con.execute("UPDATE conversations SET owner_id=? WHERE owner_id='legacy'", (username,))
+        old = con.execute("SELECT key,value FROM app_settings").fetchall()
+        for row in old:
+            con.execute("INSERT OR IGNORE INTO user_settings(user_id,key,value) VALUES(?,?,?)",
+                        (username, row["key"], row["value"]))
 
 def db_size():
     return DB_PATH.stat().st_size if DB_PATH.exists() else 0
@@ -111,10 +214,8 @@ def get_models():
     """Discover Ollama and its installed models without assuming a fixed host."""
     global OLLAMA_URL
     candidates = [OLLAMA_URL] if OLLAMA_URL else [
-        "http://ollama:11434",
-        "http://host.docker.internal:11434",
-        "http://127.0.0.1:11434",
-        "http://localhost:11434",
+        "http://ollama:11434", "http://host.docker.internal:11434",
+        "http://127.0.0.1:11434", "http://localhost:11434",
     ]
     seen = set()
     for base_url in candidates:
@@ -126,112 +227,109 @@ def get_models():
             response = requests.get(f"{base_url}/api/tags", timeout=4)
             response.raise_for_status()
             OLLAMA_URL = base_url
-            return [item.get("name", "") for item in response.json().get("models", [])
-                    if item.get("name")]
+            return [item.get("name", "") for item in response.json().get("models", []) if item.get("name")]
         except requests.RequestException:
             continue
     return []
 
-
-def configured_model(setting_key, env_value, available_models):
-    """Use env override, then saved preference, then the first installed model."""
+def configured_model(user_id, setting_key, env_value, available_models):
     if not available_models:
         return ""
-    requested = setting_get(setting_key, "") or env_value
+    requested = setting_get(user_id, setting_key, "") or env_value
     return requested if requested in available_models else available_models[0]
 
 def is_image_file(uploaded_file):
     return bool(uploaded_file and Path(uploaded_file.name).suffix.lower() in IMAGE_EXTENSIONS)
 
-
 def choose_model(uploaded_file=None):
-    """Автоматически выбирает Vision-модель для изображений, обычную — для остальных задач."""
     return VISION_MODEL if is_image_file(uploaded_file) else DEFAULT_MODEL
 
-def list_conversations():
+def list_conversations(user_id):
     with db_connect() as con:
-        return con.execute("SELECT * FROM conversations ORDER BY updated_at DESC").fetchall()
+        return con.execute("SELECT * FROM conversations WHERE owner_id=? ORDER BY updated_at DESC",
+                           (user_id,)).fetchall()
 
-def load_messages(conversation_id):
+def load_messages(conversation_id, user_id):
     with db_connect() as con:
-        rows = con.execute("SELECT role,content,display,created_at FROM messages "
-                           "WHERE conversation_id=? ORDER BY id", (conversation_id,)).fetchall()
+        rows = con.execute("""SELECT m.role,m.content,m.display,m.created_at
+            FROM messages m JOIN conversations c ON c.id=m.conversation_id
+            WHERE m.conversation_id=? AND c.owner_id=? ORDER BY m.id""",
+            (conversation_id, user_id)).fetchall()
     return [dict(row) for row in rows]
 
-def create_conversation():
+def create_conversation(user_id):
     cid = str(uuid.uuid4())
     stamp = now_local()
     with db_connect() as con:
-        con.execute("INSERT INTO conversations VALUES(?,?,?,?)",
-                    (cid, "Новый диалог", stamp, stamp))
+        con.execute("INSERT INTO conversations(id,title,created_at,updated_at,owner_id) VALUES(?,?,?,?,?)",
+                    (cid, "Новый диалог", stamp, stamp, user_id))
     return cid
 
-def save_message(cid, role, content, display):
+def save_message(cid, user_id, role, content, display):
     stamp = now_local()
     with db_connect() as con:
-        con.execute("INSERT INTO messages(conversation_id,role,content,display,created_at) "
-                    "VALUES(?,?,?,?,?)", (cid, role, content, display, stamp))
-        con.execute("UPDATE conversations SET updated_at=? WHERE id=?", (stamp, cid))
+        owned = con.execute("SELECT 1 FROM conversations WHERE id=? AND owner_id=?", (cid, user_id)).fetchone()
+        if not owned:
+            raise PermissionError("Нет доступа к этому диалогу.")
+        con.execute("INSERT INTO messages(conversation_id,role,content,display,created_at) VALUES(?,?,?,?,?)",
+                    (cid, role, content, display, stamp))
+        con.execute("UPDATE conversations SET updated_at=? WHERE id=? AND owner_id=?", (stamp, cid, user_id))
         if role == "user":
             count = con.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=?", (cid,)).fetchone()[0]
             if count == 1:
                 title = display.strip().replace("\n", " ")[:48] or "Новый диалог"
-                con.execute("UPDATE conversations SET title=? WHERE id=?", (title, cid))
+                con.execute("UPDATE conversations SET title=? WHERE id=? AND owner_id=?", (title, cid, user_id))
     return stamp
 
-def delete_conversation(cid, reason="Удаление диалога"):
+def delete_conversation(cid, user_id, reason="Удаление диалога"):
     before = db_size()
     with db_connect() as con:
-        messages = con.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=?", (cid,)).fetchone()[0]
-        exists = con.execute("SELECT 1 FROM conversations WHERE id=?", (cid,)).fetchone()
+        exists = con.execute("SELECT 1 FROM conversations WHERE id=? AND owner_id=?", (cid, user_id)).fetchone()
         if not exists:
             return 0, 0
-        con.execute("DELETE FROM conversations WHERE id=?", (cid,))
+        messages = con.execute("SELECT COUNT(*) FROM messages WHERE conversation_id=?", (cid,)).fetchone()[0]
+        con.execute("DELETE FROM conversations WHERE id=? AND owner_id=?", (cid, user_id))
         con.execute("INSERT INTO cleanup_log(cleaned_at,reason,conversations_deleted,messages_deleted,size_before,size_after) "
                     "VALUES(?,?,?,?,?,?)", (now_local(), reason, 1, messages, before, db_size()))
     return 1, messages
 
-def cleanup_old():
+def cleanup_old(user_id):
     cutoff = datetime.now().astimezone().date() - timedelta(days=int(st.session_state.retention_days))
     before = db_size()
     with db_connect() as con:
-        rows = con.execute("SELECT id,updated_at FROM conversations").fetchall()
+        rows = con.execute("SELECT id,updated_at FROM conversations WHERE owner_id=?", (user_id,)).fetchall()
         ids = []
         for row in rows:
             try:
-                last_date = datetime.fromisoformat(row["updated_at"]).astimezone().date()
+                if datetime.fromisoformat(row["updated_at"]).astimezone().date() < cutoff:
+                    ids.append(row["id"])
             except ValueError:
                 continue
-            if last_date < cutoff:
-                ids.append(row["id"])
         if not ids:
             return 0, 0
         placeholders = ",".join("?" for _ in ids)
         msg_count = con.execute(f"SELECT COUNT(*) FROM messages WHERE conversation_id IN ({placeholders})", ids).fetchone()[0]
-        con.execute(f"DELETE FROM conversations WHERE id IN ({placeholders})", ids)
+        con.execute(f"DELETE FROM conversations WHERE owner_id=? AND id IN ({placeholders})", [user_id, *ids])
         con.execute("INSERT INTO cleanup_log(cleaned_at,reason,conversations_deleted,messages_deleted,size_before,size_after) "
                     "VALUES(?,?,?,?,?,?)", (now_local(), f"Старше {st.session_state.retention_days} календарных дней",
                                              len(ids), msg_count, before, db_size()))
-    # Rebuild the database outside the deletion transaction to reclaim disk space.
     with db_connect() as con:
         con.execute("VACUUM")
-        con.execute("UPDATE cleanup_log SET size_after=? WHERE id=(SELECT MAX(id) FROM cleanup_log)",
-                    (db_size(),))
+        con.execute("UPDATE cleanup_log SET size_after=? WHERE id=(SELECT MAX(id) FROM cleanup_log)", (db_size(),))
     return len(ids), msg_count
 
-def cleanup_all():
+def cleanup_all(user_id):
     before = db_size()
     with db_connect() as con:
-        c = con.execute("SELECT COUNT(*) FROM conversations").fetchone()[0]
-        m = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-        con.execute("DELETE FROM conversations")
+        c = con.execute("SELECT COUNT(*) FROM conversations WHERE owner_id=?", (user_id,)).fetchone()[0]
+        m = con.execute("SELECT COUNT(*) FROM messages WHERE conversation_id IN "
+                        "(SELECT id FROM conversations WHERE owner_id=?)", (user_id,)).fetchone()[0]
+        con.execute("DELETE FROM conversations WHERE owner_id=?", (user_id,))
         con.execute("INSERT INTO cleanup_log(cleaned_at,reason,conversations_deleted,messages_deleted,size_before,size_after) "
-                    "VALUES(?,?,?,?,?,?)", (now_local(), "Полная очистка истории", c, m, before, db_size()))
-    # VACUUM reclaims disk space; cleanup log is preserved.
+                    "VALUES(?,?,?,?,?,?)", (now_local(), f"Полная очистка истории пользователя {user_id}", c, m, before, db_size()))
     with db_connect() as con:
         con.execute("VACUUM")
-        con.execute("UPDATE cleanup_log SET size_after=? WHERE id=(SELECT MAX(id) FROM cleanup_log)",
-                    (db_size(),))
+        con.execute("UPDATE cleanup_log SET size_after=? WHERE id=(SELECT MAX(id) FROM cleanup_log)", (db_size(),))
     return c, m
 
 def cleanup_log_rows():
@@ -263,15 +361,70 @@ def is_markdown_request(prompt):
     markers = ("markdown", "формат md", "в формате md", "сделай md", "оформи в md", "файл md", "разметке md")
     return any(x in prompt.lower() for x in markers)
 
+
 init_db()
 
+# Authentication is enforced before any chat/database content is rendered.
+users = read_users()
+if not users:
+    st.title("Первичная настройка LocalMind")
+    st.info("Создай первую учётную запись администратора. Данные будут записаны в users.yaml в открытом виде.")
+    with st.form("initial_admin_form"):
+        first_admin = st.text_input("Логин администратора")
+        first_pass = st.text_input("Пароль", type="password")
+        first_pass2 = st.text_input("Повтори пароль", type="password")
+        create_first = st.form_submit_button("Создать администратора")
+    if create_first:
+        if first_pass != first_pass2:
+            st.error("Пароли не совпадают.")
+        else:
+            try:
+                add_user(first_admin, first_pass, "admin")
+                assign_legacy_data(first_admin.strip())
+                st.success("Администратор создан. Теперь войди в систему.")
+                st.rerun()
+            except ValueError as exc:
+                st.error(str(exc))
+    st.stop()
+
+active_username = st.session_state.get("authenticated_user")
+if active_username:
+    current_users = read_users()
+    if active_username not in current_users:
+        for key in list(st.session_state.keys()):
+            del st.session_state[key]
+        active_username = None
+
+if not active_username:
+    st.title("✦ LocalMind")
+    st.subheader("Вход в систему")
+    with st.form("login_form"):
+        login_name = st.text_input("Логин")
+        login_password = st.text_input("Пароль", type="password")
+        login_submit = st.form_submit_button("Войти", type="primary")
+    if login_submit:
+        record = read_users().get(login_name.strip())
+        if record and hmac.compare_digest(login_password, record["password"]):
+            st.session_state.authenticated_user = login_name.strip()
+            st.session_state.authenticated_role = record["status"]
+            st.session_state.active_conversation = None
+            st.rerun()
+        else:
+            st.error("Неверный логин или пароль.")
+    st.stop()
+
+current_user = active_username
+current_role = read_users()[current_user]["status"]
+safe_current_user = html.escape(current_user)
+st.session_state.authenticated_role = current_role
+
 defaults = {
-    "temperature": setting_get("temperature", 0.7),
-    "max_tokens": setting_get("max_tokens", 2048),
-    "system_prompt": setting_get("system_prompt", "Ты полезный AI-ассистент. Отвечай на русском языке, понятно и по существу."),
-    "retention_days": setting_get("retention_days", 30),
-    "max_db_gb": setting_get("max_db_gb", 1.0),
-    "cleanup_prompts": setting_get("cleanup_prompts", True),
+    "temperature": setting_get(current_user, "temperature", 0.7),
+    "max_tokens": setting_get(current_user, "max_tokens", 2048),
+    "system_prompt": setting_get(current_user, "system_prompt", "Ты полезный AI-ассистент. Отвечай на русском языке, понятно и по существу."),
+    "retention_days": setting_get(current_user, "retention_days", 30),
+    "max_db_gb": setting_get(current_user, "max_db_gb", 1.0),
+    "cleanup_prompts": setting_get(current_user, "cleanup_prompts", True),
     "active_conversation": None,
     "confirm_cleanup": False,
     "confirm_delete_all": False,
@@ -279,6 +432,7 @@ defaults = {
 for key, value in defaults.items():
     if key not in st.session_state:
         st.session_state[key] = value
+
 
 st.markdown("""
 <style>
@@ -396,8 +550,8 @@ h1,h2,h3 {color:#20394a}
 """, unsafe_allow_html=True)
 
 models = get_models()
-DEFAULT_MODEL = configured_model("text_model", DEFAULT_MODEL, models)
-VISION_MODEL = configured_model("vision_model", VISION_MODEL, models)
+DEFAULT_MODEL = configured_model(current_user, "text_model", DEFAULT_MODEL, models)
+VISION_MODEL = configured_model(current_user, "vision_model", VISION_MODEL, models)
 
 if "text_model_select" not in st.session_state:
     st.session_state.text_model_select = DEFAULT_MODEL
@@ -408,18 +562,39 @@ if "vision_model_select" not in st.session_state:
 elif st.session_state.vision_model_select not in models:
     st.session_state.vision_model_select = VISION_MODEL
 
-conversations = list_conversations()
+conversations = list_conversations(current_user)
 if st.session_state.active_conversation not in [r["id"] for r in conversations]:
-    st.session_state.active_conversation = conversations[0]["id"] if conversations else create_conversation()
-    conversations = list_conversations()
+    st.session_state.active_conversation = conversations[0]["id"] if conversations else create_conversation(current_user)
+    conversations = list_conversations(current_user)
 active_id = st.session_state.active_conversation
-messages = load_messages(active_id)
+messages = load_messages(active_id, current_user)
 
 # LEFT CONTROL PANEL
 with st.sidebar:
     logo = next((p for p in LOGO_PATHS if p.is_file()), None)
     if logo:
         st.image(str(logo), use_container_width=True)
+    if st.button("Выйти из аккаунта", use_container_width=True):
+        for key in list(st.session_state.keys()):
+            del st.session_state[key]
+        st.rerun()
+    if current_role == "admin":
+        with st.expander("👥 Управление пользователями", expanded=False):
+            with st.form("add_user_form", clear_on_submit=True):
+                new_username = st.text_input("Логин нового пользователя")
+                new_password = st.text_input("Пароль", type="password")
+                new_role = st.selectbox("Статус", ["user", "admin"])
+                add_user_submit = st.form_submit_button("Добавить пользователя")
+            if add_user_submit:
+                try:
+                    add_user(new_username, new_password, new_role)
+                    st.success(f"Пользователь {new_username.strip()} создан.")
+                    st.rerun()
+                except ValueError as exc:
+                    st.error(str(exc))
+            st.caption("Пользователи из users.yaml:")
+            for listed_name, item in read_users().items():
+                st.caption(f'• {listed_name} — {item["status"]}')
     st.divider()
     st.markdown("### Ollama")
     if models:
@@ -436,8 +611,8 @@ with st.sidebar:
         DEFAULT_MODEL = st.session_state.text_model_select
         VISION_MODEL = st.session_state.vision_model_select
         if st.button("Сохранить выбор моделей"):
-            setting_set("text_model", DEFAULT_MODEL)
-            setting_set("vision_model", VISION_MODEL)
+            setting_set(current_user, "text_model", DEFAULT_MODEL)
+            setting_set(current_user, "vision_model", VISION_MODEL)
             st.toast("Выбор моделей сохранён")
     else:
         st.markdown(
@@ -449,9 +624,9 @@ with st.sidebar:
     st.divider()
     st.markdown("### История чатов")
     if st.button("＋ Новый диалог", use_container_width=True):
-        st.session_state.active_conversation = create_conversation()
+        st.session_state.active_conversation = create_conversation(current_user)
         st.rerun()
-    conversations = list_conversations()
+    conversations = list_conversations(current_user)
     if conversations:
         labels = {r["id"]: f'{r["title"]} · {r["updated_at"][:10]}' for r in conversations}
         selected_id = st.selectbox("Сохранённые диалоги", list(labels), format_func=lambda x: labels[x],
@@ -467,7 +642,7 @@ with st.sidebar:
         st.slider("Максимум токенов", 128, 8192, 128, key="max_tokens")
         if st.button("Сохранить настройки модели"):
             for k in ("system_prompt", "temperature", "max_tokens"):
-                setting_set(k, st.session_state[k])
+                setting_set(current_user, k, st.session_state[k])
             st.toast("Настройки сохранены")
         st.divider()
         st.markdown("**Хранение истории**")
@@ -476,18 +651,20 @@ with st.sidebar:
         st.checkbox("Показывать предложения об очистке", key="cleanup_prompts")
         if st.button("Сохранить настройки истории"):
             for k in ("retention_days", "max_db_gb", "cleanup_prompts"):
-                setting_set(k, st.session_state[k])
+                setting_set(current_user, k, st.session_state[k])
             st.toast("Настройки истории сохранены")
-        st.caption(f"Файл базы: {DB_PATH}")
-        st.caption(f"Текущий размер: {db_size()/1024**3:.3f} ГБ")
-        st.divider()
-        st.markdown("**Журнал очистки**")
-        logs = cleanup_log_rows()
-        if logs:
-            for item in logs[:10]:
-                st.caption(f'{item["cleaned_at"]} · {item["reason"]} · диалогов: {item["conversations_deleted"]}, сообщений: {item["messages_deleted"]}')
-        else:
-            st.caption("Операций очистки пока нет.")
+        if current_role == "admin":
+            st.caption(f"Файл базы: {DB_PATH}")
+            st.caption(f"Общий размер базы: {db_size()/1024**3:.3f} ГБ")
+        if current_role == "admin":
+            st.divider()
+            st.markdown("**Журнал очистки (администратор)**")
+            logs = cleanup_log_rows()
+            if logs:
+                for item in logs[:10]:
+                    st.caption(f'{item["cleaned_at"]} · {item["reason"]} · диалогов: {item["conversations_deleted"]}, сообщений: {item["messages_deleted"]}')
+            else:
+                st.caption("Операций очистки пока нет.")
     st.markdown("""
     <div class="contact-card">
       <b>Связаться</b><br>
@@ -501,6 +678,11 @@ with st.sidebar:
 chat_col, files_col = st.columns([4.6, 1.25], gap="large")
 
 with files_col:
+    st.markdown(
+        f'<div style="background:#ffffff;border:1px solid #dce6ef;border-radius:14px;padding:12px 14px;margin-bottom:12px">'
+        f'<b>Здравствуйте, {safe_current_user}!</b><br><span style="font-size:12px;color:#71879a">Роль: {current_role}</span></div>',
+        unsafe_allow_html=True
+    )
     st.markdown(
         """<div style="background:#ffffff;border:1px solid #dce6ef;border-radius:14px;padding:12px 14px;margin-bottom:8px">
         <div style="font-weight:700;color:#20394a">📎 Вложения</div>
@@ -544,7 +726,7 @@ with chat_col:
         c1, c2 = st.columns(2)
         with c1:
             if st.button("Да, удалить этот чат", type="primary"):
-                delete_conversation(active_id, "Ручное удаление текущего диалога")
+                delete_conversation(active_id, current_user, "Ручное удаление текущего диалога")
                 st.session_state.active_conversation = None
                 st.session_state.confirm_cleanup = False
                 st.rerun()
@@ -578,7 +760,7 @@ with chat_col:
             a, b = st.columns(2)
             with a:
                 if st.button("Подтвердить очистку старых", type="primary"):
-                    deleted, msgs = cleanup_old()
+                    deleted, msgs = cleanup_old(current_user)
                     st.session_state.show_cleanup_review = False
                     st.success(f"Удалено диалогов: {deleted}, сообщений: {msgs}.")
                     st.rerun()
@@ -588,12 +770,12 @@ with chat_col:
                     st.rerun()
 
     # Messages rendered from SQLite
-    messages = load_messages(active_id)
+    messages = load_messages(active_id, current_user)
     if messages:
         for idx, message in enumerate(messages):
             with st.chat_message(message["role"], avatar=("🧑‍🚀" if message["role"] == "user" else "🤖")):
                 st.markdown(
-                    '<div class="message-label">ВЫ</div>' if message["role"] == "user"
+                    f'<div class="message-label">{safe_current_user}</div>' if message["role"] == "user"
                     else '<div class="message-label">LocalMind</div>',
                     unsafe_allow_html=True,
                 )
@@ -656,15 +838,15 @@ with chat_col:
             except Exception as exc:
                 st.error(f"Ошибка чтения вложения: {exc}")
                 st.stop()
-        user_stamp = save_message(active_id, "user", api_text, display_text)
+        user_stamp = save_message(active_id, current_user, "user", api_text, display_text)
         with st.chat_message("user", avatar="🧑‍🚀"):
-            st.markdown('<div class="message-label">ВЫ</div>', unsafe_allow_html=True)
+            st.markdown(f'<div class="message-label">{safe_current_user}</div>', unsafe_allow_html=True)
             st.markdown(display_text)
             st.caption(format_timestamp(user_stamp))
         api_messages = []
         if st.session_state.system_prompt.strip():
             api_messages.append({"role": "system", "content": st.session_state.system_prompt})
-        for item in load_messages(active_id):
+        for item in load_messages(active_id, current_user):
             api_messages.append({"role": item["role"], "content": item["content"]})
         if image_payload and api_messages and api_messages[-1]["role"] == "user":
             api_messages[-1]["images"] = [image_payload]
@@ -694,7 +876,7 @@ with chat_col:
                             if chunk:
                                 yield chunk
                 answer = normalize_markdown(answer_slot.write_stream(generate()))
-                assistant_stamp = save_message(active_id, "assistant", answer, answer)
+                assistant_stamp = save_message(active_id, current_user, "assistant", answer, answer)
                 st.caption(format_timestamp(assistant_stamp))
             except requests.exceptions.ConnectionError:
                 answer_slot.empty()
@@ -712,21 +894,21 @@ with chat_col:
     # Export and global history actions at the bottom of the chat column.
     bottom1, bottom2 = st.columns([1, 1])
     with bottom1:
-        current_export = load_messages(active_id)
+        current_export = load_messages(active_id, current_user)
         if current_export:
             st.download_button("📤 Экспорт текущего диалога (JSON)",
                                json.dumps(current_export, ensure_ascii=False, indent=2),
                                file_name="localmind_chat.json", mime="application/json")
     with bottom2:
-        if st.button("⚠️ Очистить всю историю"):
+        if st.button("⚠️ Очистить всю мою историю"):
             st.session_state.confirm_delete_all = True
     if st.session_state.confirm_delete_all:
-        st.error("Это удалит все диалоги и сообщения. Журнал операций очистки сохранится.")
+        st.error("Это удалит все ваши диалоги и сообщения. Данные других пользователей не затрагиваются.")
         yes, no = st.columns(2)
         with yes:
             if st.button("Подтверждаю полную очистку", type="primary"):
-                c, m = cleanup_all()
-                st.session_state.active_conversation = create_conversation()
+                c, m = cleanup_all(current_user)
+                st.session_state.active_conversation = create_conversation(current_user)
                 st.session_state.confirm_delete_all = False
                 st.success(f"Удалено диалогов: {c}, сообщений: {m}.")
                 st.rerun()

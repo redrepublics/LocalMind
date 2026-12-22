@@ -1,0 +1,12 @@
+# Демонстрационные пользователи LocalMind.
+# password хранится открытым текстом — только для тестового стенда.
+users:
+  - username: "admin"
+    password: "admin123"
+    status: "admin"
+  - username: "alice"
+    password: "alice123"
+    status: "user"
+  - username: "bob"
+    password: "bob123"
+    status: "user"
